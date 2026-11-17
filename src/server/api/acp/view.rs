@@ -107,6 +107,29 @@ fn resolve_structured_seed(
             };
         }
     }
+    // A previously-structured session whose live `acp_session_id` was lost (e.g. a
+    // resume cancelled mid-flight by a daemon/worker restart) still has its ACP
+    // session id persisted in `agent_session_id`. When the structured agent owns
+    // the tool's native adapter (`tool == acp_agent`) and can resume (its
+    // `session_support` is `Some`, i.e. it declares a concrete `ResumeStrategy`),
+    // `session/load` that id instead of cold-starting a brand-new empty
+    // conversation. The agent's own `session/load` returns history, so no seeded
+    // replay; a stale id fails the load and the spawn falls back to fresh, so this
+    // is safe. Without this, non-claude agents (e.g. opencode) silently lose their
+    // conversation on a churned resume; claude stays on the transcript path above
+    // via `acp_transcript_cli_resumable`.
+    if tool == acp_agent
+        && !crate::agents::acp_transcript_cli_resumable(tool, acp_agent)
+        && crate::agents::get_agent(tool).is_some_and(|a| a.session_support.is_some())
+    {
+        if let Some(id) = agent_session_id.filter(|s| !s.trim().is_empty()) {
+            return StructuredSeed {
+                stored_acp_session_id: Some(id.to_string()),
+                seed_history_replay: import_pending,
+                import_terminal: false,
+            };
+        }
+    }
     StructuredSeed {
         stored_acp_session_id: None,
         seed_history_replay: import_pending,
@@ -827,15 +850,24 @@ async fn agent_terminal_plan(
     source_event_seq: u64,
 ) -> anyhow::Result<TerminalPlan> {
     use TerminalSwitchReason::*;
-    if instance.terminal_rebind_pending {
-        return Ok(
-            if crate::agents::terminal_tool_for_acp_agent(agent).is_none() {
-                TerminalPlan::Blocked(NoTerminalTool)
-            } else {
-                TerminalPlan::StartsFresh(AgentNotResumable)
-            },
-        );
-    }
+    let rebound;
+    let instance = if instance.terminal_rebind_pending {
+        let Some(tool) = crate::agents::terminal_tool_for_acp_agent(agent) else {
+            return Ok(TerminalPlan::Blocked(NoTerminalTool));
+        };
+        // An opencode agent's own conversation resumes with `opencode --session`, so the rebind
+        // keeps it. Any other agent switch starts the new tool fresh.
+        if tool == "opencode" && agent == "opencode" && instance.acp_session_id.is_some() {
+            let mut next = instance.clone();
+            rebind_terminal_tool(&mut next, tool);
+            rebound = next;
+            &rebound
+        } else {
+            return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
+        }
+    } else {
+        instance
+    };
     if !crate::agents::acp_transcript_cli_resumable(&instance.tool, agent) {
         return Ok(TerminalPlan::StartsFresh(AgentNotResumable));
     }
@@ -1205,6 +1237,19 @@ fn fresh_terminal_target(
     state
 }
 
+/// Bind the terminal tool an agent switch left pending to the ACP agent's own tool, with that
+/// tool's launch configuration. The conversation id is cleared here: a switch that keeps one
+/// takes it from the row's `acp_session_id` afterwards.
+fn rebind_terminal_tool(row: &mut Instance, tool: &str) {
+    row.rebind_terminal_tool_fresh(tool);
+    let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+        &row.source_profile,
+        row.repo_config_path(),
+    );
+    let yolo = row.yolo_mode;
+    crate::session::builder::apply_agent_launch_config(row, &config.session, "", "", Some(yolo));
+}
+
 fn record_retired_handoff_in(
     native: &crate::server::session_store::NativeSessionStore,
     session_id: &str,
@@ -1243,6 +1288,16 @@ fn record_retired_handoff_in(
         }
         let terminal = match &intent.context {
             TerminalHandoffContext::Keep { native_store } => {
+                if row.terminal_rebind_pending {
+                    // An agent switch to opencode left the tool unbound; the kept conversation is
+                    // opencode's own, so bind the tool first and resume it.
+                    let tool = row
+                        .agent_name
+                        .as_deref()
+                        .and_then(crate::agents::terminal_tool_for_acp_agent)
+                        .ok_or(LifecycleReservationError::Superseded)?;
+                    rebind_terminal_tool(row, tool);
+                }
                 match row.terminal_keep_context_state(Some(native_store)) {
                     Ok(terminal) => Some(terminal),
                     Err(error) => {
@@ -1262,20 +1317,7 @@ fn record_retired_handoff_in(
                         .as_deref()
                         .and_then(crate::agents::terminal_tool_for_acp_agent)
                         .ok_or(LifecycleReservationError::Superseded)?;
-                    row.rebind_terminal_tool_fresh(tool);
-                    let config =
-                        crate::session::config::repo_config::resolve_config_with_repo_or_warn(
-                            &row.source_profile,
-                            row.repo_config_path(),
-                        );
-                    let yolo = row.yolo_mode;
-                    crate::session::builder::apply_agent_launch_config(
-                        row,
-                        &config.session,
-                        "",
-                        "",
-                        Some(yolo),
-                    );
+                    rebind_terminal_tool(row, tool);
                 }
                 // Rebuild the recorded choice from the retired row.
                 let terminal = row.conversation_state();
@@ -2207,6 +2249,146 @@ mod tests {
             assert_eq!(stored.agent_session_id, None, "{}", row.title);
             assert!(!stored.terminal_rebind_pending);
         }
+        Ok(())
+    }
+
+    /// A structured session whose ACP agent was switched to opencode: the row's terminal tool
+    /// is still the old one and a rebind is pending, while opencode holds a conversation of
+    /// its own (`acp_session_id`).
+    fn agent_switched_to_opencode_row(project: &str, sid: Option<&str>) -> Instance {
+        let mut row = Instance::new("switched to opencode", project);
+        row.tool = "claude".into();
+        row.agent_name = Some("opencode".into());
+        row.view = View::Structured;
+        row.source_profile = "default".into();
+        row.acp_session_id = sid.map(Into::into);
+        row.terminal_rebind_pending = true;
+        row.command = "claude --old".into();
+        row.extra_args = "--old-arg".into();
+        row
+    }
+
+    /// An opencode 2.x store holding `sid` for `project`.
+    fn opencode_store_for(dir: &std::path::Path, project: &str, sid: &str) -> std::path::PathBuf {
+        let db_path = dir.join("opencode.db");
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL);
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, workspace_id TEXT, directory TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, NULL, ?2)",
+                rusqlite::params![sid, project],
+            )
+            .unwrap();
+        db_path
+    }
+
+    const FAKE_OPENCODE: &str =
+        "#!/bin/sh\ncase \"$1\" in --version) echo 2.0.24; exit 0;; --help) echo 'Usage: opencode [options]'; exit 0;; esac\nexec sleep 60\n";
+
+    /// After an agent switch to opencode the terminal tool must rebind, but opencode's own
+    /// conversation is resumable with `opencode --session`, so the switch carries it instead of
+    /// starting an empty one.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_check_continues_the_conversation_of_an_agent_switched_to_opencode(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let _opencode = crate::session::test_support::install_login_shell_path_command(
+            &home,
+            "opencode",
+            FAKE_OPENCODE,
+        );
+        let project = tempfile::tempdir()?;
+        let path = project.path().canonicalize()?;
+        let path = path.to_str().unwrap();
+        let store = tempfile::tempdir()?;
+        let db = opencode_store_for(store.path(), path, "ses_kept");
+        let _env = crate::session::test_support::EnvGuard::set(&[("OPENCODE_DB", &db)]);
+
+        let kept = agent_switched_to_opencode_row(path, Some("ses_kept"));
+        let absent = agent_switched_to_opencode_row(path, Some("ses_absent"));
+        let unborn = agent_switched_to_opencode_row(path, None);
+        let cases = [
+            (&kept, serde_json::json!({"context": "continues"})),
+            (
+                &absent,
+                serde_json::json!({"context": "starts_fresh", "reason": "conversation_not_bound"}),
+            ),
+            (
+                &unborn,
+                serde_json::json!({"context": "starts_fresh", "reason": "agent_not_resumable"}),
+            ),
+        ];
+        let rows: Vec<Instance> = cases.iter().map(|(row, _)| (*row).clone()).collect();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        for (row, expected) in cases {
+            let response = acp_terminal_check(State(state.clone()), Path(row.id.clone())).await;
+            let (status, body) = response_json(response).await?;
+            assert_eq!(status, StatusCode::OK, "{}: {body}", row.title);
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&body[key], value, "{}: {key} in {body}", row.title);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disable_after_agent_switch_to_opencode_keeps_the_agents_conversation(
+    ) -> anyhow::Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let _opencode = crate::session::test_support::install_login_shell_path_command(
+            &home,
+            "opencode",
+            FAKE_OPENCODE,
+        );
+        crate::session::config::update_app_state(|state| {
+            state.has_acknowledged_agent_hooks = true
+        })?;
+        let project = tempfile::tempdir()?;
+        let path = project.path().canonicalize()?;
+        let path = path.to_str().unwrap();
+        let store = tempfile::tempdir()?;
+        let db = opencode_store_for(store.path(), path, "ses_kept");
+        let _env = crate::session::test_support::EnvGuard::set(&[("OPENCODE_DB", &db)]);
+        let row = agent_switched_to_opencode_row(path, Some("ses_kept"));
+        let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
+            crate::tmux::Session::generate_name(&row.id, &row.title),
+        );
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = acp_disable(
+            State(state.clone()),
+            Path(row.id.clone()),
+            Default::default(),
+        )
+        .await
+        .into_response();
+
+        let (status, body) = response_json(response).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let stored = crate::session::Storage::open_unwatched("default")?.load()?;
+        let stored = stored.iter().find(|r| r.id == row.id).unwrap();
+        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(stored.tool, "opencode", "the terminal tool still rebinds");
+        assert!(!stored.terminal_rebind_pending);
+        assert_eq!(
+            stored.agent_session_id.as_deref(),
+            Some("ses_kept"),
+            "the switch minted a new conversation instead of carrying opencode's own"
+        );
         Ok(())
     }
 
@@ -4311,9 +4493,26 @@ mod tests {
                 None,
                 false,
             ),
+            // Native non-claude adapter with a persisted ACP id + a resumable
+            // strategy: session/load it instead of cold-starting an empty
+            // session (regression guard for the churned-resume context loss).
+            // No seeded replay; the agent's own session/load returns history.
+            // Does not apply to opencode: opencode's own CLI-resumable path
+            // above already handles it with richer (replay-seeded) behavior.
             (
                 "codex",
                 "codex",
+                None,
+                Some("agent-1"),
+                false,
+                true,
+                Some("agent-1"),
+                false,
+            ),
+            // Unknown tool (no agent def, session_support indeterminate): stay fresh.
+            (
+                "nope",
+                "nope",
                 None,
                 Some("agent-1"),
                 false,
