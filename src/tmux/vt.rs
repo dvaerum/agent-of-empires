@@ -890,16 +890,16 @@ pub(super) fn session_holds_pane(
     })
 }
 
-/// The held channel's pane, kept after its socket fails while the pane is
-/// still in `session` on the server it was armed on.
+/// The held channel's pane, while the pane is still in `session` on the server it was armed on.
+/// A live socket is no proof of that: a stop+start gives the session a new pane under a new id
+/// while the old generation's channel is still registered.
 pub(crate) fn channel_pane_id(
     session: &str,
     deadline: &crate::tmux::TmuxCommandDeadline,
 ) -> Option<String> {
     let channel = lookup(session)?;
-    (channel.is_alive()
-        || session_holds_pane(session, &channel.server_pid, &channel.target, deadline))
-    .then(|| channel.target.clone())
+    session_holds_pane(session, &channel.server_pid, &channel.target, deadline)
+        .then(|| channel.target.clone())
 }
 
 fn lookup_osc52(session: &str) -> Option<Arc<Osc52Channel>> {
@@ -3865,6 +3865,27 @@ pub(crate) fn register_live_target_for_test(
 ) -> Arc<VtChannel> {
     let (mut channel, lifecycle) = dummy_channel_with_input(name, dir, false);
     Arc::get_mut(&mut channel).expect("fresh channel").target = target.to_string();
+    VtLifecycle::Live.store(&lifecycle);
+    REGISTRY
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), Arc::downgrade(&channel));
+    channel
+}
+
+/// [`register_live_target_for_test`] on a pane that is really in a tmux session: the channel also
+/// names the server that pane lives on, as one armed there does.
+#[cfg(test)]
+pub(crate) fn register_live_on_server_for_test(
+    name: &str,
+    dir: &std::path::Path,
+    target: &str,
+) -> Arc<VtChannel> {
+    let (mut channel, lifecycle) = dummy_channel_with_input(name, dir, false);
+    let held = Arc::get_mut(&mut channel).expect("fresh channel");
+    held.target = target.to_string();
+    held.server_pid = server_pid(target, &crate::tmux::TmuxCommandDeadline::new())
+        .expect("a pane on a running tmux server");
     VtLifecycle::Live.store(&lifecycle);
     REGISTRY
         .lock()
