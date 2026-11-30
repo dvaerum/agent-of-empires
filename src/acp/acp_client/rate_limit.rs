@@ -22,13 +22,35 @@ impl CapturedReset {
     }
 }
 
+/// Opencode's quota errors, named in `data.errorName`; it reports no reset time.
+const OPENCODE_LIMIT_NAMES: [&str; 8] = [
+    "provider.rate-limit",
+    "provider.quota",
+    "provider.free-limit",
+    "provider.go-limit",
+    "provider.budget-limit",
+    "provider.model-budget-limit",
+    "provider.chatgpt-limit",
+    "provider.chatgpt-workspace-limit",
+];
+
 /// Reset time comes only from a captured rejected-window epoch; the localized
 /// message is displayed verbatim, never parsed.
 pub(crate) fn classify_rate_limit_error(
     err: &agent_client_protocol::Error,
     captured: Option<CapturedReset>,
 ) -> Option<RateLimitInfo> {
-    let kind = err.data.as_ref()?.get("errorKind")?.as_str()?;
+    let data = err.data.as_ref()?;
+    let kind = match data.get("errorKind").and_then(|k| k.as_str()) {
+        Some(kind) => kind,
+        None => {
+            let name = data.get("errorName")?.as_str()?;
+            if !OPENCODE_LIMIT_NAMES.contains(&name) {
+                return None;
+            }
+            "rate_limit"
+        }
+    };
     (kind == "rate_limit").then(|| RateLimitInfo {
         status: err.message.clone(),
         resets_at: captured.as_ref().map(|c| c.resets_at),
@@ -48,7 +70,11 @@ pub(crate) fn classify_rate_limit_from_message(
         "\"errorKind\": \"rate_limit\"",
     ]
     .iter()
-    .any(|fingerprint| message.contains(fingerprint));
+    .any(|fingerprint| message.contains(fingerprint))
+        || OPENCODE_LIMIT_NAMES.iter().any(|name| {
+            message.contains(&format!("\"errorName\":\"{name}\""))
+                || message.contains(&format!("\"errorName\": \"{name}\""))
+        });
     matched.then(|| RateLimitInfo {
         status: message.to_string(),
         resets_at: captured.as_ref().map(|c| c.resets_at),
@@ -271,6 +297,72 @@ mod tests {
             }
         }
         assert!(classify_rate_limit_from_message("connection refused", None).is_none());
+    }
+
+    /// Opencode names its quota errors in `data.errorName` and reports no reset time.
+    const OPENCODE_LIMIT_NAMES: [&str; 8] = [
+        "provider.rate-limit",
+        "provider.quota",
+        "provider.free-limit",
+        "provider.go-limit",
+        "provider.budget-limit",
+        "provider.model-budget-limit",
+        "provider.chatgpt-limit",
+        "provider.chatgpt-workspace-limit",
+    ];
+
+    #[test]
+    fn opencode_quota_errors_are_rate_limits() {
+        for name in OPENCODE_LIMIT_NAMES {
+            let data = json!({ "service": "session", "errorName": name });
+            let info = classify_rate_limit_error(
+                &err("Internal error: Free usage limit reached.", Some(data)),
+                None,
+            )
+            .unwrap_or_else(|| panic!("{name} was not classified"));
+            assert_eq!(info.kind, "rate_limit", "{name}");
+            assert!(info.status.contains("usage limit reached"), "{name}");
+            assert_eq!(info.resets_at, None, "{name}: opencode reports no reset");
+
+            // The same error flattened into a connection error's message, pretty-printed or not.
+            for rendered in [
+                format!("{{\n  \"service\": \"session\",\n  \"errorName\": \"{name}\"\n}}"),
+                format!("{{\"errorName\":\"{name}\"}}"),
+            ] {
+                let message = format!("ACP connection failed: Internal error: limit: {rendered}");
+                let info = classify_rate_limit_from_message(&message, None)
+                    .unwrap_or_else(|| panic!("{name} was not classified from {message:?}"));
+                assert_eq!(info.kind, "rate_limit", "{name}");
+                assert_eq!(info.resets_at, None, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_opencode_provider_errors_are_not_rate_limits() {
+        for name in [
+            "provider.invalid-request",
+            "provider.auth",
+            "provider.content-filter",
+            "provider.invalid-output",
+            "provider.unsupported-operation",
+        ] {
+            let data = json!({ "service": "session", "errorName": name });
+            assert!(
+                classify_rate_limit_error(&err("refused", Some(data)), None).is_none(),
+                "{name}"
+            );
+            let message = format!("ACP connection failed: {{\n  \"errorName\": \"{name}\"\n}}");
+            assert!(
+                classify_rate_limit_from_message(&message, None).is_none(),
+                "{name}"
+            );
+        }
+        // The word alone is not enough: only the agent's own error name is a fingerprint.
+        assert!(
+            classify_rate_limit_from_message("you reached the free-limit of patience", None)
+                .is_none()
+        );
     }
 
     #[test]
