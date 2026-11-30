@@ -179,6 +179,7 @@ export function TextField({
   placeholder,
   mono,
   multiline,
+  password,
   row,
 }: {
   label: string;
@@ -188,6 +189,9 @@ export function TextField({
   placeholder?: string;
   mono?: boolean;
   multiline?: boolean;
+  /** Render a masked secret input (`<input type="password">`, dots by
+   *  default). Ignored when `multiline` is set (a secret is single-line). */
+  password?: boolean;
   row?: RowLabel;
 }) {
   const draft = useDraft(value, (next) => {
@@ -213,7 +217,7 @@ export function TextField({
         />
       ) : (
         <input
-          type="text"
+          type={password ? "password" : "text"}
           {...rowInputProps(row)}
           {...draft.props}
           onKeyDown={(e) => {
