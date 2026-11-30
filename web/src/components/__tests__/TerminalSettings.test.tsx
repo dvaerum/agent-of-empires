@@ -37,11 +37,17 @@ describe("TerminalSettings localStorage contract", () => {
     expect(readStored()[key]).toBe(expected);
   });
 
+  it("keeps the soft keyboard from opening on its own by default", () => {
+    const { container } = render(<TerminalSettings />);
+    const checkbox = container.querySelectorAll("input[type=checkbox]")[0] as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+  });
+
   it("checkboxes write the keyboard, persistent-terminal and scrollbar flags", () => {
     const { container } = render(<TerminalSettings />);
     const checkboxes = container.querySelectorAll("input[type=checkbox]");
     fireEvent.click(checkboxes[0]!);
-    expect(readStored().autoOpenKeyboard).toBe(false);
+    expect(readStored().autoOpenKeyboard).toBe(true);
     fireEvent.click(checkboxes[1]!);
     expect(readStored().persistentTerminals).toBe(true);
     fireEvent.click(checkboxes[2]!);
